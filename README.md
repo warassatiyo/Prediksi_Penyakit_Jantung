@@ -1,29 +1,96 @@
-# Prediksi Penyakit Jantung — CRISP-DM (Cleveland, 303 pasien)
+# Prediksi Penyakit Jantung
 
-| File | Isi |
-|---|---|
-| `Heart_Disease_CRISP-DM.ipynb` | Notebook lengkap 6 fase (sudah berisi output & grafik) |
-| `Final_Report.md` | Final report: dokumentasi 6 fase + hasil |
-| `heart_pipeline.py` | Preprocessing (imputasi → clip IQR → one-hot → VIF → scaling) + bundle model + penjelasan per pasien |
-| `app.py` | API Flask `POST /predict`, `GET /health` |
-| `monitoring.py` | Log prediksi, drift PSI, aturan re-training (CLI) |
-| `heart_model.joblib` | Model yang siap dipakai API |
+Aplikasi terpisah: Streamlit sebagai frontend dan Flask/Gunicorn sebagai REST API.
 
-## Menjalankan
-```bash
-# Windows (Python 3.13)
-py -3.13 -m pip install -r requirements.txt
-jupyter notebook Heart_Disease_CRISP-DM.ipynb    # atau unggah ke Google Colab -> Run all (~3-4 menit, 1 CPU)
+## Struktur
 
-py -3.13 app.py                                    # API di http://localhost:8000
-curl -X POST localhost:8000/predict -H "Content-Type: application/json" -d '{"age":63,"sex":1,"cp":4,"trestbps":145,"chol":233,"fbs":1,"restecg":2,"thalach":150,"exang":0,"oldpeak":2.3,"slope":3,"ca":0,"thal":6}'
-py -3.13 monitoring.py --model heart_model.joblib --log logs/predictions.jsonl
+```text
+prediksi_penyakit_jantung/
+├── app.py
+├── requirements.txt
+├── heart_pipeline.py
+├── heart_model.joblib
+├── README.md
+├── .gitignore
+├── api/
+│   ├── __init__.py
+│   ├── app.py
+│   └── requirements.txt
+├── .streamlit/
+│   └── config.toml
+├── logs/
+│   └── .gitkeep
+├── render.yaml
+└── tests/
+    └── test_api.py
 ```
-Produksi: `gunicorn -w 2 -b 0.0.0.0:8000 "app:create_app()"`.
 
-## Catatan penting
-- `ca` dan `thal` boleh dikosongkan (null) pada request → diimputasi persis seperti saat training, dan dilaporkan di `imputed_fields`.
-- Kodifikasi UCI: `cp` 1–4, `restecg` 0–2, `slope` 1–3, `thal` ∈ {3, 6, 7}, `ca` 0–3.
-- Notebook menulis ulang `heart_pipeline.py`, `app.py`, `monitoring.py` lewat `%%writefile` agar self-contained (Colab).
-- Hasil grid search di-cache di `cache/` saat notebook dijalankan; hapus folder itu untuk menghitung ulang.
-- **Alat bantu keputusan klinis, bukan pengganti diagnosis dokter.** Belum divalidasi pada populasi Indonesia.
+Model dan preprocessing tidak diganti atau dilatih ulang. Model bundle memerlukan versi scikit-learn yang kompatibel dengan file yang tersimpan; backend saat ini dikunci ke `scikit-learn==1.9.1`.
+
+## Jalankan lokal
+
+Terminal 1 — backend:
+
+```powershell
+py -3.13 -m pip install -r api/requirements.txt
+$env:MODEL_PATH="heart_model.joblib"
+$env:PRED_LOG="logs/predictions.jsonl"
+py -3.13 -m flask --app "api.app:create_app()" run --port 8000
+```
+
+Terminal 2 — frontend:
+
+```powershell
+py -3.13 -m pip install -r requirements.txt
+$env:API_URL="http://127.0.0.1:8000"
+py -3.13 -m streamlit run app.py
+```
+
+Frontend tersedia di `http://localhost:8501`. Gunicorn produksi:
+
+```bash
+gunicorn -w 1 -b 0.0.0.0:$PORT "api.app:create_app()"
+```
+
+## Endpoint API
+
+- `GET /health`
+- `GET /schema`
+- `POST /predict`
+
+Log prediksi berisi request ID, timestamp, risiko, kategori, dan versi model; tidak berisi fitur atau identitas pasien.
+
+## Streamlit Community Cloud
+
+1. Push repository ke GitHub, branch `main`.
+2. Buat aplikasi Streamlit dengan Main file `app.py`.
+3. Tambahkan secret:
+
+```toml
+API_URL = "https://nama-api.onrender.com"
+```
+
+Jangan mengaktifkan Flask di Streamlit Cloud.
+
+## Render
+
+`render.yaml` menyediakan konfigurasi web service:
+
+- Build: `python -m pip install -r api/requirements.txt`
+- Start: `gunicorn -w 1 -b 0.0.0.0:$PORT "api.app:create_app()"`
+- Health check: `/health`
+- `MODEL_PATH=heart_model.joblib`
+- `PRED_LOG=logs/predictions.jsonl`
+
+Pastikan root repository berisi `heart_model.joblib` dan `heart_pipeline.py`, lalu deploy Blueprint atau buat Web Service manual. Gunakan URL Render sebagai `API_URL` pada Streamlit.
+
+## Pengujian
+
+```powershell
+py -3.13 -m pip install pytest
+py -3.13 -m pytest -q
+```
+
+## Catatan keamanan dan medis
+
+Frontend tidak memuat model atau pipeline, API tidak menyimpan fitur kesehatan pada log, dan semua respons model harus diperlakukan sebagai alat bantu keputusan, bukan diagnosis medis.

@@ -1,0 +1,10 @@
+flask>=3.0
+gunicorn>=22.0
+pandas>=3.0
+numpy>=1.26
+scipy>=1.11
+scikit-learn==1.9.1
+xgboost>=2.0
+shap>=0.45
+statsmodels>=0.14
+joblib>=1.3

@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: heart-risk-api
+    runtime: python
+    plan: free
+    buildCommand: python -m pip install -r api/requirements.txt
+    startCommand: gunicorn -w 1 -b 0.0.0.0:$PORT "api.app:create_app()"
+    healthCheckPath: /health
+    envVars:
+      - key: MODEL_PATH
+        value: heart_model.joblib
+      - key: PRED_LOG
+        value: logs/predictions.jsonl

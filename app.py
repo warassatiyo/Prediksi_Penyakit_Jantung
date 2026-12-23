@@ -1,97 +1,145 @@
-"""
-app.py  --  API prediksi risiko penyakit jantung (Flask)
-
-Jalankan (dev)  :  python app.py
-Jalankan (prod) :  gunicorn -w 2 -b 0.0.0.0:8000 "app:create_app()"
-
-POST /predict   body JSON: 13 fitur pasien (kodifikasi UCI)
-GET  /health
-"""
 from __future__ import annotations
 
-import json
-import math
 import os
-import time
-import uuid
-from datetime import datetime, timezone
-from pathlib import Path
+from typing import Any
 
-import joblib
-import pandas as pd
-from flask import Flask, jsonify, request
+import requests
+import streamlit as st
 
-from heart_pipeline import RAW_FEATURES, FEATURE_SPECS, HeartRiskBundle  # noqa: F401  (dibutuhkan joblib)
 
 NOTE = "Alat bantu keputusan klinis, bukan pengganti diagnosis dokter."
-OPTIONAL = {"ca", "thal"}     # butuh fluoroskopi / tes thallium -> boleh kosong (diimputasi seperti saat training)
 
 
-def validate(payload):
-    """Kembalikan (data_bersih, daftar_error)."""
-    if not isinstance(payload, dict):
-        return None, ["Body harus berupa objek JSON"]
-    clean, errors = {}, []
-    for f in RAW_FEATURES:
-        v = payload.get(f)
-        if v is None:
-            if f in OPTIONAL:
-                clean[f] = float("nan")
-            else:
-                errors.append(f"'{f}' wajib diisi")
-            continue
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or (isinstance(v, float) and math.isnan(v)):
-            errors.append(f"'{f}' harus berupa angka")
-            continue
-        spec = FEATURE_SPECS[f]
+def get_api_url() -> str:
+    url = os.getenv("API_URL", "").strip()
+    if not url:
+        try:
+            url = str(st.secrets["API_URL"]).strip()
+        except Exception:
+            url = ""
+    return url.rstrip("/")
+
+
+@st.cache_data(ttl=30)
+def api_get(api_url: str, path: str, timeout: float = 8.0):
+    return requests.get(f"{api_url}{path}", timeout=timeout)
+
+
+def api_status(api_url: str) -> dict[str, Any]:
+    if not api_url:
+        return {"ok": False, "message": "API_URL belum dikonfigurasi."}
+    try:
+        response = api_get(api_url, "/health")
+        response.raise_for_status()
+        return {"ok": True, "data": response.json()}
+    except requests.RequestException as exc:
+        return {"ok": False, "message": f"API tidak dapat dijangkau: {exc}"}
+    except ValueError:
+        return {"ok": False, "message": "API mengembalikan respons yang tidak valid."}
+
+
+st.set_page_config(page_title="Prediksi Penyakit Jantung", page_icon="❤", layout="wide")
+st.title("Dashboard Prediksi Penyakit Jantung")
+st.caption(NOTE)
+
+api_url = get_api_url()
+status = api_status(api_url)
+with st.sidebar:
+    st.header("Status API")
+    if status["ok"]:
+        st.success("Terhubung")
+        st.json(status["data"])
+    else:
+        st.error(status["message"])
+
+if not api_url:
+    st.info("Atur API_URL pada Streamlit Secrets atau environment variable.")
+    st.stop()
+
+try:
+    schema_response = api_get(api_url, "/schema")
+    schema_response.raise_for_status()
+    schema = schema_response.json()
+except requests.RequestException as exc:
+    st.error(f"Tidak dapat mengambil spesifikasi fitur dari API: {exc}")
+    st.stop()
+except ValueError:
+    st.error("Respons /schema dari API tidak valid.")
+    st.stop()
+
+features = schema["features"]
+payload: dict[str, Any] = {}
+
+st.subheader("Data pasien")
+cols = st.columns(2)
+for index, name in enumerate(schema["raw_features"]):
+    spec = features[name]
+    container = cols[index % 2]
+    optional = name in schema.get("optional", [])
+    with container:
         if "values" in spec:
-            if v not in spec["values"]:
-                errors.append(f"'{f}' harus salah satu dari {list(spec['values'])}")
-        elif not (spec["min"] <= v <= spec["max"]):
-            errors.append(f"'{f}' di luar rentang wajar [{spec['min']}, {spec['max']}]")
-        clean[f] = float(v)
-    return (clean if not errors else None), errors
+            choices = [(str(value), int(value), spec["values"][str(value)]) for value in spec["values"]]
+            labels = [f"{value} - {label}" for _, value, label in choices]
+            if optional:
+                labels = ["Tidak diketahui"] + labels
+                selected = st.selectbox(spec["label"], labels, key=name)
+                payload[name] = None if selected == "Tidak diketahui" else int(selected.split(" - ", 1)[0])
+            else:
+                selected = st.selectbox(spec["label"], labels, key=name)
+                payload[name] = int(selected.split(" - ", 1)[0])
+        else:
+            payload[name] = st.number_input(
+                spec["label"],
+                min_value=float(spec["min"]),
+                max_value=float(spec["max"]),
+                value=float(spec["default"]),
+                key=name,
+            )
 
-
-def create_app(model_path: str | None = None, log_path: str | None = None) -> Flask:
-    model_path = model_path or os.getenv("MODEL_PATH", "heart_model.joblib")
-    log_path = Path(log_path or os.getenv("PRED_LOG", "logs/predictions.jsonl"))
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-
-    bundle: HeartRiskBundle = joblib.load(model_path)
-    version = bundle.metadata["version"]
-    # warm-up: bangun explainer & jalankan sekali agar request pertama tidak lambat
-    warm = pd.DataFrame([{f: (list(s["values"])[0] if "values" in s else s["min"]) for f, s in FEATURE_SPECS.items()}])
-    bundle.predict_proba(warm); bundle.explain(warm, top_k=1)
-
-    app = Flask(__name__)
-
-    @app.get("/health")
-    def health():
-        return jsonify(status="ok", model=bundle.model_name, version=version, threshold=bundle.threshold)
-
-    @app.post("/predict")
-    def predict():
-        t0 = time.perf_counter()
-        data, errors = validate(request.get_json(silent=True))
-        if errors:
-            return jsonify(error="input tidak valid", details=errors), 422
-        X = pd.DataFrame([data])[RAW_FEATURES]
-        imputed = [f for f in RAW_FEATURES if math.isnan(data[f])]
-        risk = float(bundle.predict_proba(X)[0])
-        prediction = "sakit" if risk >= bundle.threshold else "sehat"
-        factors = bundle.explain(X, top_k=5)[0]
-        rid = uuid.uuid4().hex[:12]
-        with log_path.open("a", encoding="utf-8") as fh:        # log tanpa identitas pasien
-            fh.write(json.dumps({"request_id": rid, "timestamp": datetime.now(timezone.utc).isoformat(),
-                                 "inputs": {k: (None if math.isnan(v) else v) for k, v in data.items()}, "risk": round(risk, 4), "prediction": prediction,
-                                 "model_version": version}) + "\n")
-        return jsonify(risk=round(risk, 3), prediction=prediction, top_factors=factors, imputed_fields=imputed,
-                       threshold=bundle.threshold, request_id=rid, model_version=version,
-                       latency_ms=round((time.perf_counter() - t0) * 1000, 1), note=NOTE)
-
-    return app
-
-
-if __name__ == "__main__":
-    create_app().run(host="0.0.0.0", port=int(os.getenv("PORT", 8000)))
+if st.button("Prediksi risiko", type="primary", use_container_width=True):
+    try:
+        response = requests.post(f"{api_url}/predict", json=payload, timeout=12)
+    except requests.RequestException as exc:
+        st.error(f"API tidak tersedia: {exc}")
+    else:
+        if response.status_code == 422:
+            try:
+                st.error(response.json().get("details", "Input tidak valid"))
+            except ValueError:
+                st.error("Input tidak valid.")
+        elif response.status_code >= 500:
+            try:
+                st.error(response.json().get("error", "Terjadi kesalahan pada API"))
+            except ValueError:
+                st.error("Terjadi kesalahan pada API")
+        elif not response.ok:
+            st.error(f"API mengembalikan HTTP {response.status_code}.")
+        else:
+            try:
+                result = response.json()
+            except ValueError:
+                st.error("Respons prediksi tidak valid.")
+            else:
+                risk = float(result["risk"])
+                left, right = st.columns([1, 2])
+                with left:
+                    st.metric("Skor risiko", f"{risk:.3f}")
+                    st.metric("Kategori", result["prediction"].upper())
+                    st.progress(min(max(risk, 0.0), 1.0))
+                with right:
+                    st.subheader("Faktor berpengaruh")
+                    factors = result.get("top_factors", [])
+                    if factors:
+                        chart_data = {item["label"]: abs(float(item["contribution"])) for item in factors}
+                        st.bar_chart(chart_data)
+                        for item in factors:
+                            st.write(f"{item['label']}: {item['effect']} ({item['contribution']})")
+                st.caption(
+                    f"Versi model: {result.get('model_version', '-')} | "
+                    f"Latency: {result.get('latency_ms', '-')} ms | "
+                    f"Request ID: {result.get('request_id', '-')}"
+                )
+                imputed = result.get("imputed_fields", [])
+                if imputed:
+                    st.info("Fitur diimputasi: " + ", ".join(imputed))
+                st.warning(NOTE)
